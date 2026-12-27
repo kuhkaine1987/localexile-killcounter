@@ -1,0 +1,44 @@
+{
+  "id": "killcounter",
+  "name": "Kill Counter",
+  "description": "Map device kill counter without having to use specific map device. Toggleable with Alt+K or you can set your own key.",
+  "author": "kuhkaine1987",
+  "version": "1.0.0",
+  "compatibleClientVersions": [
+    "0.10.0-beta"
+  ],
+  "tags": [
+    "Quality of Life",
+    "Statistics",
+    "UI"
+  ],
+  "kind": "feature",
+  "depends": [
+    "Game"
+  ],
+  "leagues": "all",
+  "assembly": "killcounter.dll",
+  "enabled": true,
+  "nativeClient": {
+    "required": false,
+    "sdkVersionRange": ">=1.7.0 <2.0.0",
+    "supportedBuilds": [
+      "3.29.3d",
+      "3.29.3c"
+    ],
+    "assembly": "killcounter.Client.dll",
+    "overlays": [],
+    "replaces": [],
+    "rawAccess": false,
+    "customOpcodes": [],
+    "gealBuiltins": [],
+    "customControls": [],
+    "contentRegistries": [],
+    "serverHalf": {
+      "id": "killcounter",
+      "minVersion": "1.0.0",
+      "supportsGracefulFallback": true,
+      "channelName": "killcounter"
+    }
+  }
+}

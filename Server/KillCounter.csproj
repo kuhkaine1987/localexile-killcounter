@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>KillCounter.Server</RootNamespace>
+    <AssemblyName>killcounter</AssemblyName>
+    <!-- Emit a portable IL-only .NET assembly so Waypoint community discovery accepts killcounter.dll. -->
+    <Precompile>false</Precompile>
+  </PropertyGroup>
+
+  <Target Name="CleanTransitiveFrameworkCopies" AfterTargets="Build">
+    <Delete Files="$(OutputPath)GameServer.Data.dll;$(OutputPath)GameServer.Data.pdb;$(OutputPath)GameServer.Storage.dll;$(OutputPath)GameServer.Storage.pdb" />
+  </Target>
+</Project>

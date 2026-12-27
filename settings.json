@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "settings": {
+    "enabled": {
+      "type": "bool",
+      "default": true,
+      "label": "Enable Kill Counter",
+      "description": "Show the native Kill Counter HUD regardless of which map device is placed."
+    },
+    "showInMaps": {
+      "type": "bool",
+      "default": true,
+      "label": "Show in Maps",
+      "description": "Display the Kill Counter HUD while inside map areas."
+    },
+    "showInHideout": {
+      "type": "bool",
+      "default": true,
+      "label": "Show in Hideout",
+      "description": "Display the Kill Counter HUD while inside your hideout."
+    },
+    "showHudToggleButton": {
+      "type": "bool",
+      "default": true,
+      "label": "Show HUD Toggle Button",
+      "description": "Display the round Kill Counter toggle button below the Kill Counter (matching the native map device button)."
+    }
+  }
+}
