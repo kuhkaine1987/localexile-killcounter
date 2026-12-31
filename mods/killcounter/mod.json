@@ -3,7 +3,7 @@
   "name": "Kill Counter",
   "description": "Map device kill counter without having to use specific map device. Toggleable with Alt+K or you can set your own key.",
   "author": "kuhkaine1987",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "compatibleClientVersions": [
     "0.10.0-beta"
   ],

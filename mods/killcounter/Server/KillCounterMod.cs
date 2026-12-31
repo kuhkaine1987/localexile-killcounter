@@ -23,6 +23,23 @@ public sealed class KillCounterMod : IMod, IDisposable
     const byte HostRulesetId = LiteWireCodec.DefaultHostRulesetId; // 0xA0
     const long TickPushIntervalMs = 250;
     const int MaxPanelRows = 6;
+    const int MaxTrackedRuns = 64;
+    const int MaxCountedMonstersPerRun = 200_000;
+
+    readonly record struct RunKey(Guid Run, ushort Area, ulong Instance)
+    {
+        public bool IsEmpty => Run == Guid.Empty && Area == 0 && Instance == 0;
+        public static RunKey ForRun(Guid run) => new(run, 0, 0);
+        public static RunKey ForInstance(ushort area, ulong instance) => new(Guid.Empty, area, instance);
+    }
+
+    sealed class RunKillTracker
+    {
+        public readonly Lock Lock = new();
+        public readonly Dictionary<string, ulong[]> ByCharacter = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<uint> CountedMonsters = [];
+        public long LastTouchedMs = Environment.TickCount64;
+    }
 
     sealed record ModChoices(
         bool Enabled = true,
@@ -38,11 +55,14 @@ public sealed class KillCounterMod : IMod, IDisposable
         public bool CustomPanelActive;
         public long LastTickPushMs;
         public string LastRowsSignature = "";
+        public string LastNativeSignature = "";
     }
 
     readonly ConcurrentDictionary<string, PlayerPrefs> _prefsByAccount = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, (ushort Area, bool HasKillBoard)> _pendingAreaKillBoard = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, byte> _leceAccounts = new(StringComparer.OrdinalIgnoreCase);
+    readonly ConcurrentDictionary<ushort, bool> _mapAreaCache = new();
+    readonly ConcurrentDictionary<RunKey, RunKillTracker> _runs = new();
     readonly ConditionalWeakTable<Player, PlayerHudState> _playerStates = new();
     PlayerPrefs _defaults = new(true, true, true);
     ServerBridgeLite<Player>? _bridge;
@@ -95,6 +115,7 @@ public sealed class KillCounterMod : IMod, IDisposable
             await bridge.TryHandleChatCommandAsync(channel.Player, line).ConfigureAwait(false));
 
         GameHooks.AreaStatsComposed.Add(_owner, OnAreaStatsComposed);
+        GameEvents.Kill.Add(_owner, OnKill);
         GameEvents.ClientReady.Add(_owner, OnClientReady);
         GameEvents.AreaTick.Add(_owner, GameEvents.Always(OnAreaTick));
         GameEvents.PlayerLeaving.Add(_owner, OnPlayerLeaving);
@@ -113,6 +134,8 @@ public sealed class KillCounterMod : IMod, IDisposable
         _prefsByAccount.Clear();
         _pendingAreaKillBoard.Clear();
         _leceAccounts.Clear();
+        _runs.Clear();
+        _mapAreaCache.Clear();
     }
 
     PlayerPrefs GetPrefs(string character)
@@ -136,11 +159,78 @@ public sealed class KillCounterMod : IMod, IDisposable
     static bool IsKillBoardDeviceType(int deviceType) =>
         deviceType is 24 or 47 or 62 or 63 or 64;
 
-    static bool IsMapOrHideout(ushort areaHash, bool hasMapRun, out bool isMap, out bool isHideout)
+    bool IsMapAreaCached(ushort areaHash) =>
+        _mapAreaCache.GetOrAdd(areaHash, static h => Game.MapDevices.IsMapArea(h));
+
+    bool IsMapOrHideout(ushort areaHash, bool hasMapRun, out bool isMap, out bool isHideout)
     {
-        isMap = hasMapRun || Game.MapDevices.IsMapArea(areaHash);
+        isMap = hasMapRun || IsMapAreaCached(areaHash);
         isHideout = !isMap && HideoutCatalog.ByArea(areaHash) is not null;
         return isMap || isHideout;
+    }
+
+    RunKey ActiveRunKey(Player player)
+    {
+        if (IsMapAreaCached(player.Layout.Hash) || Game.MapRunOf(player) is not null)
+        {
+            if (MapDevice.ForInstance(player) is { } map)
+                return RunKey.ForRun(map.Run);
+            return player.InstanceNumber != 0 ? RunKey.ForInstance(player.Layout.Hash, player.InstanceNumber) : default;
+        }
+
+        if (MapDevice.AtEntrance(player.Layout.Hash, player.InstanceNumber) is { PortalsLeft: > 0 } shared)
+            return RunKey.ForRun(shared.Run);
+
+        if (MapDevice.OpenOf(CharacterName(player)) is { PortalsLeft: > 0 } own
+            && (own.Entrance ?? own.ReturnTo) is { } at
+            && at.Area == player.Layout.Hash && at.Instance == player.InstanceNumber)
+            return RunKey.ForRun(own.Run);
+
+        return default;
+    }
+
+    RunKillTracker GetOrAddRun(RunKey key)
+    {
+        if (_runs.TryGetValue(key, out var existing)) return existing;
+        if (_runs.Count >= MaxTrackedRuns) PruneOldRuns();
+        return _runs.GetOrAdd(key, static _ => new RunKillTracker());
+    }
+
+    void PruneOldRuns()
+    {
+        foreach (var pair in _runs.OrderBy(static p => Volatile.Read(ref p.Value.LastTouchedMs)).Take(_runs.Count / 2))
+            _runs.TryRemove(pair.Key, out _);
+    }
+
+    void OnKill(KillContext kill)
+    {
+        var player = kill.Player;
+        if (!Game.CurrentGameWork || player.Closed || player.LeavingArea) return;
+
+        int rarity = (int)kill.Monster.Rarity;
+        if ((uint)rarity >= 4) return;
+
+        if (Game.MapRunOf(player) is null && !IsMapAreaCached(player.Layout.Hash))
+            return;
+
+        var key = ActiveRunKey(player);
+        if (key.IsEmpty) return;
+
+        var run = GetOrAddRun(key);
+        string character = CharacterName(player);
+        long now = Environment.TickCount64;
+        lock (run.Lock)
+        {
+            if (kill.Monster.ObjectId == 0
+                || run.CountedMonsters.Count >= MaxCountedMonstersPerRun
+                || run.CountedMonsters.Add(kill.Monster.ObjectId))
+            {
+                if (!run.ByCharacter.TryGetValue(character, out var counts))
+                    run.ByCharacter[character] = counts = new ulong[4];
+                counts[rarity] = AddSaturated(counts[rarity], 1);
+                Volatile.Write(ref run.LastTouchedMs, now);
+            }
+        }
     }
 
     static bool ShouldBeActive(PlayerPrefs prefs, bool isMap, bool isHideout) =>
@@ -180,6 +270,7 @@ public sealed class KillCounterMod : IMod, IDisposable
         state.EnteredMapWithNativeKillBoard = enteredMapWithNative;
         state.CustomPanelActive = false;
         state.LastRowsSignature = "";
+        state.LastNativeSignature = "";
         state.LastTickPushMs = 0;
 
         var prefs = GetPrefs(player);
@@ -194,7 +285,8 @@ public sealed class KillCounterMod : IMod, IDisposable
         if (!Game.CurrentGameWork || player.Closed || player.LeavingArea || !player.Connection.PlayerSent)
             return;
 
-        if (!_playerStates.TryGetValue(player, out var state) || !state.CustomPanelActive)
+        if (!_playerStates.TryGetValue(player, out var state)
+            || (!state.CustomPanelActive && !state.EnteredMapWithNativeKillBoard))
             return;
 
         long now = Environment.TickCount64;
@@ -205,18 +297,35 @@ public sealed class KillCounterMod : IMod, IDisposable
 
         var rows = BuildAggregatedRows(player);
         string sig = RowsSignature(rows);
-        if (sig == state.LastRowsSignature)
-            return;
 
-        state.LastRowsSignature = sig;
-        if (_bridge is not { } bridge)
-            return;
+        if (state.CustomPanelActive)
+        {
+            if (sig == state.LastRowsSignature)
+                return;
 
-        var prefs = GetPrefs(player);
-        await bridge.TrySendAsync(
-            player,
-            new KillCounterStateSyncMessage(prefs.Enabled, prefs.ShowInMaps, prefs.ShowInHideout, true, true, rows))
-            .ConfigureAwait(false);
+            state.LastRowsSignature = sig;
+            if (_bridge is not { } bridge)
+                return;
+
+            var prefs = GetPrefs(player);
+            await bridge.TrySendAsync(
+                player,
+                new KillCounterStateSyncMessage(prefs.Enabled, prefs.ShowInMaps, prefs.ShowInHideout, true, true, rows))
+                .ConfigureAwait(false);
+        }
+        else if (state.EnteredMapWithNativeKillBoard)
+        {
+            var prefs = GetPrefs(player);
+            if (!ShouldBeActive(prefs, isMap: true, isHideout: false) || sig == state.LastNativeSignature)
+                return;
+
+            state.LastNativeSignature = sig;
+            var entries = ToWireEntries(rows);
+            await Send(
+                player,
+                InstanceEntities.MapDeviceStatsReply(entries),
+                $"0x0091 kill counter update: {entries.Count} row(s)").ConfigureAwait(false);
+        }
     }
 
     Task OnPlayerLeaving(Player player, string reason)
@@ -263,7 +372,10 @@ public sealed class KillCounterMod : IMod, IDisposable
                 InstanceProtocol.AreaStatUpdate(MapDeviceTypeStatId, targetType),
                 $"0x019e map_device_type={targetType} (kill counter {(activeHere ? "ON" : "OFF")})").ConfigureAwait(false);
 
-            var entries = MtxStatisticTracking.MapDeviceEntries(player);
+            var rows = BuildAggregatedRows(player);
+            state.LastNativeSignature = RowsSignature(rows);
+            Volatile.Write(ref state.LastTickPushMs, Environment.TickCount64);
+            var entries = ToWireEntries(rows);
             await Send(
                 player,
                 InstanceEntities.MapDeviceStatsReply(entries),
@@ -308,17 +420,17 @@ public sealed class KillCounterMod : IMod, IDisposable
             .ConfigureAwait(false);
     }
 
-    static KillCounterRow[] BuildAggregatedRows(Player player)
+    KillCounterRow[] BuildAggregatedRows(Player player)
     {
-        var entries = MtxStatisticTracking.MapDeviceEntries(player);
-        if (entries.Count == 0)
-            return [new KillCounterRow(CharacterName(player), 0, 0, 0, 0)];
-
-        List<string> order = new(Math.Min(entries.Count, MaxPanelRows));
+        string viewer = CharacterName(player);
         Dictionary<string, (ulong N, ulong M, ulong R, ulong U)> totals = new(StringComparer.OrdinalIgnoreCase);
 
+        var entries = MtxStatisticTracking.MapDeviceEntries(player);
         foreach (var entry in entries)
         {
+            if (entry.Normal == 0 && entry.Magic == 0 && entry.Rare == 0 && entry.Unique == 0)
+                continue;
+
             if (totals.TryGetValue(entry.Name, out var acc))
             {
                 totals[entry.Name] = (
@@ -329,17 +441,51 @@ public sealed class KillCounterMod : IMod, IDisposable
             }
             else
             {
-                if (order.Count >= MaxPanelRows) continue;
-                order.Add(entry.Name);
                 totals[entry.Name] = (entry.Normal, entry.Magic, entry.Rare, entry.Unique);
             }
         }
 
-        if (order.Count == 0)
-            return [new KillCounterRow(CharacterName(player), 0, 0, 0, 0)];
+        var key = ActiveRunKey(player);
+        if (!key.IsEmpty && _runs.TryGetValue(key, out var run))
+        {
+            lock (run.Lock)
+            {
+                foreach (var (name, counts) in run.ByCharacter)
+                {
+                    if (counts[0] == 0 && counts[1] == 0 && counts[2] == 0 && counts[3] == 0)
+                        continue;
 
-        var rows = new KillCounterRow[order.Count];
-        for (int i = 0; i < order.Count; i++)
+                    if (totals.TryGetValue(name, out var acc))
+                    {
+                        totals[name] = (
+                            Math.Max(acc.N, counts[0]),
+                            Math.Max(acc.M, counts[1]),
+                            Math.Max(acc.R, counts[2]),
+                            Math.Max(acc.U, counts[3]));
+                    }
+                    else
+                    {
+                        totals[name] = (counts[0], counts[1], counts[2], counts[3]);
+                    }
+                }
+            }
+        }
+
+        if (totals.Count == 0)
+            return [new KillCounterRow(viewer, 0, 0, 0, 0)];
+
+        List<string> order = [.. totals.Keys];
+        order.Sort((a, b) =>
+        {
+            bool aViewer = string.Equals(a, viewer, StringComparison.OrdinalIgnoreCase);
+            bool bViewer = string.Equals(b, viewer, StringComparison.OrdinalIgnoreCase);
+            if (aViewer != bViewer) return aViewer ? -1 : 1;
+            return StringComparer.OrdinalIgnoreCase.Compare(a, b);
+        });
+
+        int count = Math.Min(order.Count, MaxPanelRows);
+        var rows = new KillCounterRow[count];
+        for (int i = 0; i < count; i++)
         {
             string name = order[i];
             var (n, m, r, u) = totals[name];
@@ -352,6 +498,32 @@ public sealed class KillCounterMod : IMod, IDisposable
         }
 
         return rows;
+    }
+
+    static List<InstanceEntities.MapDeviceStatEntry> ToWireEntries(KillCounterRow[] rows)
+    {
+        var entries = new List<InstanceEntities.MapDeviceStatEntry>(rows.Length);
+        foreach (var row in rows)
+        {
+            ulong normal = row.Normal, magic = row.Magic, rare = row.Rare, unique = row.Unique;
+            if (normal == 0 && magic == 0 && rare == 0 && unique == 0)
+            {
+                entries.Add(new(row.Name, 0, 0, 0, 0));
+                continue;
+            }
+
+            while (normal != 0 || magic != 0 || rare != 0 || unique != 0)
+            {
+                ushort n = (ushort)Math.Min(normal, ushort.MaxValue);
+                ushort m = (ushort)Math.Min(magic, ushort.MaxValue);
+                ushort r = (ushort)Math.Min(rare, ushort.MaxValue);
+                ushort u = (ushort)Math.Min(unique, ushort.MaxValue);
+                entries.Add(new(row.Name, n, m, r, u));
+                normal -= n; magic -= m; rare -= r; unique -= u;
+            }
+        }
+
+        return entries;
     }
 
     static ulong AddSaturated(ulong current, ulong amount) =>
